@@ -1,0 +1,7 @@
+<Solution>
+  <Project Path="EmeraldVBlank/EmeraldVBlank.csproj" />
+  <Project Path="EmeraldVBlank.Sound/EmeraldVBlank.Sound.csproj" />
+  <Project Path="EmeraldVBlank.Sound.Generate/EmeraldVBlank.Sound.Generate.csproj" />
+  <Project Path="EmeraldVBlank.Sound.Tests/EmeraldVBlank.Sound.Tests.csproj" />
+  <Project Path="EmeraldVBlank.Tests/EmeraldVBlank.Tests.csproj" />
+</Solution>

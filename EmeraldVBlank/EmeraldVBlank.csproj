@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <EmbeddedResource Include="Areas.json" LogicalName="Areas.json" />
+    <EmbeddedResource Include="Timing.json" LogicalName="Timing.json" />
+    <InternalsVisibleTo Include="EmeraldVBlank.Tests" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\EmeraldVBlank.Sound\EmeraldVBlank.Sound.csproj" PrivateAssets="compile" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="PokemonPRNG.LCG32.StandardLCG" Version="1.0.1" />
+  </ItemGroup>
+
+</Project>
