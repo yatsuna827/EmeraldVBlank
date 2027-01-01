@@ -20,7 +20,30 @@ enum FixedGender
     FemaleOrGenderless,
 }
 
-sealed record SpeciesTiming(int Cycles, FixedGender FixedGender);
+enum SlotType
+{
+    Other,
+    Steel,
+    Electric,
+}
+
+enum MapMatch
+{
+    None,
+    OtherGroup,
+    OtherNumber,
+    Same,
+}
+
+sealed record SpeciesTiming(int Cycles, int GenderRatio, SlotType FirstType = SlotType.Other, SlotType SecondType = SlotType.Other)
+{
+    public FixedGender FixedGender => GenderRatio switch
+    {
+        0 => FixedGender.Male,
+        >= 254 => FixedGender.FemaleOrGenderless,
+        _ => FixedGender.None,
+    };
+}
 
 public sealed class Area
 {
@@ -44,16 +67,29 @@ public sealed class Area
 
     internal Place Place { get; }
     internal bool IsDark { get; }
-    internal bool IsInRoamerGroup { get; }
+    internal bool IsInRouteGroup { get; }
+    internal int MapNumber { get; }
     internal ImmutableArray<bool> IsSameGroupHeaders { get; }
     internal ImmutableArray<SpeciesTiming> SpeciesTimings { get; }
 
     private readonly string _search;
     private readonly Dictionary<string, int> _tileCycles;
 
-    public static Area Get(string id) => _areas.TryGetValue(id, out var area) ? area : throw new ArgumentException($"{id} では野生のポケモンが出ない", nameof(id));
+    public static Area Get(string id)
+    {
+        if (id is "26.26" or "26.39") throw new NotImplementedException($"{id} は未対応です");
+        return _areas.TryGetValue(id, out var area) ? area : throw new ArgumentException($"{id} では野生のポケモンが出ない", nameof(id));
+    }
 
     internal string GetTileKey(TileSet tileSet) => $"{(IsWater ? "Water" : "Land")}/{(int)tileSet}{_search}";
+
+    internal MapMatch CompareRoamer(Roamer? roamer)
+        => roamer is null ? MapMatch.None : !IsInRouteGroup ? MapMatch.OtherGroup : MapNumber == GetMapNumber(roamer.Route) ? MapMatch.Same : MapMatch.OtherNumber;
+
+    internal MapMatch CompareOutbreak(Outbreak? outbreak)
+        => outbreak is null ? MapMatch.None : MapNumber != GetMapNumber(outbreak.Route) ? MapMatch.OtherNumber : IsInRouteGroup ? MapMatch.Same : MapMatch.OtherGroup;
+
+    private static int GetMapNumber(int route) => route - 85;
 
     internal int GetTileCycles(Song song) => _tileCycles[song.ToString()];
 
@@ -61,18 +97,28 @@ public sealed class Area
 
     private Area(AreaData data, int[] headerGroups)
     {
-        const int roamerGroup = 0;
-
-        var group = int.Parse(data.Id[..data.Id.IndexOf('.')]);
+        var map = data.Id.Split('-')[0].Split('.');
+        var group = int.Parse(map[0]);
+        MapNumber = int.Parse(map[1]);
         (Id, Name, IsWater, ObjectCount, IsDark, _tileCycles) = (data.Id, data.Name, data.Id.EndsWith("-water"), data.ObjectCount, data.IsDark, data.Songs);
         _search = data.Search is null ? "" : $"/{data.Search}";
         Place = Enum.Parse<Place>(data.Place);
         Songs = [.. data.Songs.Keys.Select(Enum.Parse<Song>)];
         TileSets = [.. data.TileSets.Select(Enum.Parse<TileSet>)];
-        IsInRoamerGroup = group == roamerGroup;
+        IsInRouteGroup = group == 0;
         IsSameGroupHeaders = [.. headerGroups.Take(data.Header).Select(x => x == group)];
         Slots = [.. data.Slots.Select(x => new Slot(x[0].GetString()!, x[1].GetInt32(), x[2].GetInt32()))];
-        SpeciesTimings = [.. data.Slots.Select(x => new SpeciesTiming(x[3].GetInt32(), (FixedGender)x[4].GetInt32()))];
+        SpeciesTimings = [.. data.Slots.Select(x => ReadSpeciesTiming(x))];
+    }
+
+    private static SpeciesTiming ReadSpeciesTiming(JsonElement[] slot)
+    {
+        var timing = new SpeciesTiming(slot[3].GetInt32(), slot[4].GetInt32());
+        return slot.Length == 5 ? timing : timing with
+        {
+            FirstType = Enum.Parse<SlotType>(slot[5][0].GetString()!),
+            SecondType = Enum.Parse<SlotType>(slot[5][1].GetString()!),
+        };
     }
 
     private static Dictionary<string, Area> Read()

@@ -6,18 +6,50 @@ sealed record DivisionTiming(Segment Immediate, Dictionary<(int, int), Segment> 
 
 readonly record struct DivisionEnd(int? LastShift, int QuotientBits, bool IsDivisible);
 
-sealed record SearchTiming(Segment Start, Segment?[][] Headers, Dictionary<string, Segment> Tiles, Dictionary<string, Segment> Saves);
+sealed record SearchTiming(Segment Start, Segment?[][] Headers, Dictionary<string, Segment> Tiles);
 
-sealed record EggTiming(Segment[] Levels);
+sealed record RoamerTiming(Dictionary<MapMatch, Segment> Land, Dictionary<MapMatch, Segment> Water);
+
+sealed record OutbreakTiming(Dictionary<MapMatch, Segment> Checks, Segment Fails, Segment AppearsWithEgg, Segment AppearsWithLead);
+
+sealed record BeginTiming(Segment Land, Segment Water);
+
+sealed record EggTiming(BeginTiming Begin, Segment[] Levels);
 
 sealed record LeadTiming(
+    BeginTiming Begin,
     Segment Level,
     Segment[][]?[][][] Steps,
     Segment[]?[][][] LastSteps,
     Segment[]?[][] WaterLastSteps,
     Segment[]?[][][] FixedGenderLastSteps,
-    Segment[]?[] SynchronizeLastSteps,
-    Segment[] Synchronize);
+    Dictionary<(LeadAbility, int), Segment[]?[]> OwnLastSteps,
+    Segment[] Synchronize,
+    Segment MagnetPullFails,
+    Segment StaticFails,
+    Segment StaticOnWaterFails,
+    ScanTiming Scan,
+    Segment?[][] LevelAbility,
+    CuteCharmTiming CuteCharm);
+
+sealed record ScanTiming(
+    Segment Start,
+    Segment?[][] Slots,
+    Segment?[] Found,
+    Segment?[] MagnetPullEmpty,
+    Segment?[] StaticEmpty,
+    Segment?[] StaticOnWaterEmpty,
+    Segment Chosen);
+
+sealed record CuteCharmTiming(
+    Segment Failed,
+    Segment Succeeded,
+    Segment[][]?[] GenderSteps,
+    Segment[]?[][] LastGenderSteps,
+    Segment Nature,
+    Segment Retry,
+    Segment[] RetryGender,
+    Segment[] First);
 
 sealed record AcceptTiming(Segment First, Segment[][] Between, Segment[] Orders, Dictionary<int, Segment> Species, Segment?[] Bodies);
 
@@ -49,6 +81,8 @@ static class Timing
     public static readonly DivisionTiming Division;
     public static readonly DivisionTiming SignedDivision;
     public static readonly SearchTiming Search;
+    public static readonly RoamerTiming Roamer;
+    public static readonly OutbreakTiming Outbreak;
     public static readonly Segment[] Slots;
     public static readonly Segment[] WaterSlots;
     public static readonly Segment Nature;
@@ -73,23 +107,59 @@ static class Timing
         var search = generation.GetProperty("encounter");
         Search = new(
             Get(search.GetProperty("start")),
-            [.. search.GetProperty("headers").EnumerateArray().Select(x => x.EnumerateArray().Select(GetOrNull).ToArray())],
-            GetByName(search.GetProperty("tile")),
-            GetByName(search.GetProperty("save")));
+            GetTable(search.GetProperty("headers")),
+            GetByName(search.GetProperty("tile")));
+        var roamer = search.GetProperty("roamer");
+        Roamer = new(
+            GetByMatch(roamer.GetProperty("Land"), [MapMatch.None, MapMatch.OtherGroup, MapMatch.OtherNumber, MapMatch.Same]),
+            GetByMatch(roamer.GetProperty("Water"), [MapMatch.None, MapMatch.OtherGroup, MapMatch.OtherNumber, MapMatch.Same]));
+        var appears = search.GetProperty("outbreakAppears");
+        Outbreak = new(
+            GetByMatch(search.GetProperty("outbreak"), [MapMatch.None, MapMatch.OtherNumber, MapMatch.OtherGroup, MapMatch.Same]),
+            Get(search.GetProperty("outbreakFails")),
+            Get(appears.GetProperty("Egg")),
+            Get(appears.GetProperty("Lead")));
+        var begin = search.GetProperty("begin");
         Slots = GetAll(generation.GetProperty("slots"));
         WaterSlots = GetAll(generation.GetProperty("waterSlots"));
         Nature = Get(generation.GetProperty("nature"));
         Retry = Get(generation.GetProperty("retry"));
-        Egg = new(GetAll(generation.GetProperty("egg").GetProperty("level")));
+        Egg = new(GetBegin(begin.GetProperty("Egg")), GetAll(generation.GetProperty("egg").GetProperty("level")));
         var lead = generation.GetProperty("lead");
+        var fails = lead.GetProperty("abilityFails");
+        var scan = lead.GetProperty("scan");
+        var empty = scan.GetProperty("empty");
+        var cuteCharm = lead.GetProperty("cuteCharm");
         Lead = new(
+            GetBegin(begin.GetProperty("Lead")),
             Get(lead.GetProperty("level")),
             [.. lead.GetProperty("steps").EnumerateArray().Select(x => x.EnumerateArray().Select(GetSteps).ToArray())],
             [.. lead.GetProperty("lastSteps").EnumerateArray().Select(x => x.EnumerateArray().Select(GetByOrder).ToArray())],
             [.. lead.GetProperty("waterLastSteps").EnumerateArray().Select(GetByOrder)],
             [.. lead.GetProperty("fixedGenderLastSteps").EnumerateArray().Select(x => x.EnumerateArray().Select(GetByOrder).ToArray())],
-            GetByOrder(lead.GetProperty("ownLastSteps").GetProperty("Synchronize0")),
-            GetAll(lead.GetProperty("synchronize")));
+            lead.GetProperty("ownLastSteps").EnumerateObject().ToDictionary(x => (Enum.Parse<LeadAbility>(x.Name[..^1]), x.Name[^1] - '0'), x => GetByOrder(x.Value)),
+            GetAll(lead.GetProperty("synchronize")),
+            Get(fails.GetProperty("MagnetPull")),
+            Get(fails.GetProperty("Static")),
+            Get(fails.GetProperty("StaticWater")),
+            new(
+                Get(scan.GetProperty("start")),
+                GetTable(scan.GetProperty("slots")),
+                GetAllOrNull(scan.GetProperty("found")),
+                GetAllOrNull(empty.GetProperty("MagnetPull")),
+                GetAllOrNull(empty.GetProperty("Static")),
+                GetAllOrNull(empty.GetProperty("StaticWater")),
+                Get(scan.GetProperty("chosen"))),
+            GetTable(lead.GetProperty("levelAbility")),
+            new(
+                Get(cuteCharm.GetProperty("failed")),
+                Get(cuteCharm.GetProperty("succeeded")),
+                GetSteps(cuteCharm.GetProperty("genderSteps")),
+                [.. cuteCharm.GetProperty("lastGenderSteps").EnumerateArray().Select(GetByOrder)],
+                Get(cuteCharm.GetProperty("nature")),
+                Get(cuteCharm.GetProperty("retry")),
+                GetAll(cuteCharm.GetProperty("retryGender")),
+                GetAll(cuteCharm.GetProperty("first"))));
 
         var accept = generation.GetProperty("accept");
         Accept = new(
@@ -118,6 +188,10 @@ static class Timing
 
         Segment Get(JsonElement index) => segments[index.GetInt32()];
         Segment? GetOrNull(JsonElement index) => index.GetInt32() < 0 ? null : Get(index);
+        Segment?[] GetAllOrNull(JsonElement indexes) => [.. indexes.EnumerateArray().Select(GetOrNull)];
+        Segment?[][] GetTable(JsonElement rows) => [.. rows.EnumerateArray().Select(GetAllOrNull)];
+        Dictionary<MapMatch, Segment> GetByMatch(JsonElement x, MapMatch[] order) => order.Zip(GetAll(x)).ToDictionary(y => y.First, y => y.Second);
+        BeginTiming GetBegin(JsonElement x) => new(Get(x.GetProperty("Land")), Get(x.GetProperty("Water")));
         Segment[] GetAll(JsonElement indexes) => [.. indexes.EnumerateArray().Select(Get)];
         Dictionary<string, Segment> GetByName(JsonElement x) => x.EnumerateObject().ToDictionary(y => y.Name, y => Get(y.Value));
         Segment[][]?[] GetSteps(JsonElement orders) => [.. orders.EnumerateArray()

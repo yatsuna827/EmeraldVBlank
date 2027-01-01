@@ -4,7 +4,7 @@ namespace EmeraldVBlank.Tests;
 
 public class PredictionTests
 {
-    private static readonly SaveState _save = new(IsLButtonA: true, HasRoamer: true);
+    private static readonly SaveState _save = new(IsLButtonA: true, Roamer: Roamer.Route110, Outbreak: null);
 
     [Fact]
     public void 実機で出た個体が候補に入る()
@@ -20,7 +20,7 @@ public class PredictionTests
 
             var prediction = Prediction.Predict(0x19ECD559, advances, lead, new Spot(area, area.Songs[0], area.TileSets[0], 0), _save, startup);
 
-            return !prediction.Candidates.Any(c => x[6].Split('|').Contains(c.Individual.ToString()));
+            return !prediction.Candidates.Any(c => x[6].Split('|').Contains(((WildEncounter)c.Encounter).Individual.ToString()));
         }).ToArray();
 
         Assert.Empty(misses);
@@ -34,7 +34,7 @@ public class PredictionTests
         Assert.False(prediction.IsStable);
         Assert.Equal(
             ["58FE4772 26-25-26-21-30-26", "5A7269F3 10-2-7-19-23-24"],
-            prediction.Candidates.Select(c => c.Individual.ToString()).Order());
+            prediction.Candidates.Select(c => ((WildEncounter)c.Encounter).Individual.ToString()).Order());
     }
 
     [Theory]
@@ -42,6 +42,18 @@ public class PredictionTests
     [InlineData(3)]
     public void 近くにある物の数がマップにある数の範囲外なら例外になる(int nearbyObjects)
         => Assert.Throws<ArgumentOutOfRangeException>(() => new Spot(Area.VictoryRoad1F, Song.VictoryRoad, TileSet.Secondary, nearbyObjects));
+
+    [Fact]
+    public void 徘徊ポケモンが同じ道路にいると候補に入る()
+    {
+        var spot = new Spot(Area.Get("0.33"), Area.Get("0.33").Songs[0], Area.Get("0.33").TileSets[0], 0);
+
+        var encounters = Enumerable.Range(2000, 40)
+            .Select(advances => Prediction.Predict(0x19ECD559, advances, Lead.Egg, spot, new SaveState(true, Roamer.Route118, null), new Startup(1548, 3)))
+            .SelectMany(x => x.Candidates.Select(c => c.Encounter));
+
+        Assert.Contains(new RoamerEncounter(), encounters);
+    }
 
     [Fact]
     public void その場所で流れない曲なら例外になる()
@@ -71,7 +83,7 @@ public class PredictionTests
                             {
                                 var dma = new DmaSchedule(start, area.IsDark);
                                 try { Clock.PassFirstVBlank(spot, _save, frame, phase, ref dma); }
-                                catch (InvalidOperationException e) { failures.Add($"{area} {song} {nearbyObjects} {e.Message}"); }
+                                catch (NotImplementedException e) { failures.Add($"{area} {song} {nearbyObjects} {e.Message}"); }
                             }
                         }
                     }

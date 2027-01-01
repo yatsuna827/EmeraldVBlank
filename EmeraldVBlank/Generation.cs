@@ -1,224 +1,253 @@
 using EmeraldVBlank.Sound;
 
-using PokemonPRNG.LCG32.StandardLCG;
-
 namespace EmeraldVBlank;
 
-readonly record struct GenerationResult(Slot Slot, int Level, Individual Individual, IReadOnlyList<int> VBlankTimes, int EndTime);
+readonly record struct GenerationResult(Encounter Encounter, IReadOnlyList<int> VBlankTimes, int EndTime);
 
 static class Generation
 {
+    private const int ScannedSlots = 12;
+    private const int OutbreakProbability = 50;
+
     private static readonly int[] _slotThresholds = [20, 40, 50, 60, 70, 80, 85, 90, 94, 98, 99, 100];
     private static readonly int[] _waterSlotThresholds = [60, 90, 95, 99, 100];
 
     public static GenerationResult Run(uint seed, Lead lead, Spot spot, SaveState save, SoundUpdates sound, int soundDmaStart, int phase, int shift)
     {
         var area = spot.Area;
-        var dma = new DmaSchedule(soundDmaStart, area.IsDark);
-        var time = Clock.PassFirstVBlank(spot, save, sound.Frames[0], Timing.VBlank.Phases[phase], ref dma);
-        var vcountFrame = 0;
-        var vblankTimes = new List<int>();
-        var reads = 0u;
-        var returnTime = 0;
-        byte[]? delaysAfterReturn = [];
-        var nextEvent = GetNextEvent();
-        var division = new List<Segment>(10);
+        var clock = new GenerationClock(seed, spot, save, sound, soundDmaStart, phase, shift);
 
         PassSearch();
-        if (lead.Pid is not null)
-        {
-            if (!area.IsWater) PassAbilityCheck(0, Timing.Lead.LastSteps[lead.AbilityNumber][0]);
-            PassAbilityCheck(1, area.IsWater ? Timing.Lead.WaterLastSteps[lead.AbilityNumber] : Timing.Lead.LastSteps[lead.AbilityNumber][1]);
-        }
+        if (PassRoamer()) return new(new RoamerEncounter(), clock.VBlankTimes, clock.Time);
 
-        var slot = PassSlot();
-        var species = area.SpeciesTimings[slot];
-        var level = PassLevel();
+        var isOutbreak = !area.IsWater && PassOutbreak();
+        var (slot, species, level) = isOutbreak
+            ? (save.Outbreak!.Slot, save.Outbreak.SpeciesTiming, save.Outbreak.Slot.MinLevel)
+            : PassSlotAndLevel();
+        var isCuteCharm = lead.Pid is not null && species.FixedGender == FixedGender.None && PassCuteCharm();
         var nature = PassNature();
-
-        Pass(Timing.Nature);
-        while (true)
-        {
-            Divide(reads, 25, Timing.Division);
-            if (reads % 25 == nature) break;
-            Pass(Timing.Retry);
-        }
-
-        var pid = reads;
-        Pass(Timing.Accept.First);
+        var pid = isCuteCharm ? PassPidWithCuteCharm(species.GenderRatio) : PassPid();
         PassAccepted(pid);
 
-        return new(area.Slots[slot], level, Individual.Create(pid, reads & 0xFFFF, reads >> 16), vblankTimes, time);
+        var individual = Individual.Create(pid, clock.Reads & 0xFFFF, clock.LastRand);
+        return new(new WildEncounter(slot, level, individual, isOutbreak), clock.VBlankTimes, clock.Time);
 
         void PassSearch()
         {
-            Pass(Timing.Search.Start);
-            foreach (var (i, isSameGroup) in area.IsSameGroupHeaders.Index()) Pass(Timing.Search.Headers[i == 0 ? 0 : 1][isSameGroup ? 1 : 0]!);
-            Pass(Timing.Search.Tiles[area.GetTileKey(spot.TileSet)]);
-            var roamer = !save.HasRoamer ? 0 : area.IsInRoamerGroup ? 2 : 1;
-            Pass(Timing.Search.Saves[$"{(lead.Pid is null ? "Egg" : "Lead")}/{(area.IsWater ? "Water" : "Land")}/{roamer}"]);
+            clock.Pass(Timing.Search.Start);
+            foreach (var (i, isSameGroup) in area.IsSameGroupHeaders.Index()) clock.Pass(Timing.Search.Headers[i == 0 ? 0 : 1][isSameGroup ? 1 : 0]!);
+            clock.Pass(Timing.Search.Tiles[area.GetTileKey(spot.TileSet)]);
+        }
+
+        bool PassRoamer()
+        {
+            var match = area.CompareRoamer(save.Roamer);
+            clock.Pass((area.IsWater ? Timing.Roamer.Water : Timing.Roamer.Land)[match]);
+            return match == MapMatch.Same && clock.LastRand % 4 == 0;
+        }
+
+        bool PassOutbreak()
+        {
+            var match = area.CompareOutbreak(save.Outbreak);
+            clock.Pass(Timing.Outbreak.Checks[match]);
+            if (match != MapMatch.Same) return false;
+
+            var value = clock.LastRand;
+            clock.Divide(value, 100, Timing.Division);
+            var appears = value % 100 < OutbreakProbability;
+            clock.Pass(!appears ? Timing.Outbreak.Fails : lead.Pid is null ? Timing.Outbreak.AppearsWithEgg : Timing.Outbreak.AppearsWithLead);
+            return appears;
+        }
+
+        (Slot, SpeciesTiming, int) PassSlotAndLevel()
+        {
+            var begin = lead.Pid is null ? Timing.Egg.Begin : Timing.Lead.Begin;
+            clock.Pass(area.IsWater ? begin.Water : begin.Land);
+            var slot = (lead.Pid is null ? null : PassSlotAbilities()) ?? PassSlot();
+            return (area.Slots[slot], area.SpeciesTimings[slot], PassLevel(area.Slots[slot], area.SpeciesTimings[slot].FixedGender));
+        }
+
+        int? PassSlotAbilities()
+        {
+            if (!area.IsWater && PassAbilityCheck(AbilityCheck.MagnetPull, Timing.Lead.LastSteps[lead.AbilityNumber][0]))
+            {
+                if (clock.LastRand % 2 == 1) clock.Pass(Timing.Lead.MagnetPullFails);
+                else if (PassScan(SlotType.Steel, Timing.Lead.Scan.MagnetPullEmpty) is { } slot) return slot;
+            }
+
+            var lastSteps = area.IsWater ? Timing.Lead.WaterLastSteps[lead.AbilityNumber] : Timing.Lead.LastSteps[lead.AbilityNumber][1];
+            if (!PassAbilityCheck(AbilityCheck.Static, lastSteps)) return null;
+            if (clock.LastRand % 2 == 0) return PassScan(SlotType.Electric, area.IsWater ? Timing.Lead.Scan.StaticOnWaterEmpty : Timing.Lead.Scan.StaticEmpty);
+
+            clock.Pass(area.IsWater ? Timing.Lead.StaticOnWaterFails : Timing.Lead.StaticFails);
+            return null;
+        }
+
+        int? PassScan(SlotType type, Segment?[] empty)
+        {
+            var scan = Timing.Lead.Scan;
+            var matches = new int[ScannedSlots];
+            foreach (var (i, x) in area.SpeciesTimings.Index()) matches[i] = x.FirstType == type ? 1 : x.SecondType == type ? 2 : 0;
+            var slots = Enumerable.Range(0, ScannedSlots).Where(i => matches[i] != 0).ToArray();
+
+            clock.Pass(scan.Start);
+            for (var i = 0; i < ScannedSlots - 1; i++) clock.Pass(scan.Slots[i == 0 ? 0 : 1][matches[i]]!);
+            if (slots.Length is 0 or ScannedSlots)
+            {
+                clock.Pass(empty[matches[^1]]!);
+                return null;
+            }
+
+            clock.Pass(scan.Found[matches[^1]]!);
+            var value = clock.LastRand;
+            clock.Divide(value, (uint)slots.Length, Timing.SignedDivision);
+            clock.Pass(scan.Chosen);
+            return slots[value % slots.Length];
         }
 
         int PassSlot()
         {
-            var value = reads >> 16;
-            Divide(value, 100, Timing.Division);
+            var value = clock.LastRand;
+            clock.Divide(value, 100, Timing.Division);
             var slot = Array.FindIndex(area.IsWater ? _waterSlotThresholds : _slotThresholds, t => value % 100 < t);
-            Pass((area.IsWater ? Timing.WaterSlots : Timing.Slots)[slot]);
+            clock.Pass((area.IsWater ? Timing.WaterSlots : Timing.Slots)[slot]);
             return slot;
         }
 
-        int PassLevel()
+        int PassLevel(Slot slot, FixedGender fixedGender)
         {
-            var value = reads >> 16;
-            var (_, min, max) = area.Slots[slot];
-            var range = (uint)(max - min + 1);
-            Divide(value, range, Timing.SignedDivision);
+            var value = clock.LastRand;
+            var range = (uint)(slot.MaxLevel - slot.MinLevel + 1);
+            clock.Divide(value, range, Timing.SignedDivision);
+            var level = slot.MinLevel + (int)(value % range);
 
             if (lead.Pid is null)
             {
-                Pass(Timing.Egg.Levels[(int)species.FixedGender]);
+                clock.Pass(Timing.Egg.Levels[(int)fixedGender]);
+                return level;
             }
-            else
+
+            clock.Pass(Timing.Lead.Level);
+            var lastSteps = fixedGender == FixedGender.None
+                ? Timing.Lead.LastSteps[lead.AbilityNumber][2]
+                : Timing.Lead.FixedGenderLastSteps[lead.AbilityNumber][(int)fixedGender - 1];
+            if (!PassAbilityCheck(AbilityCheck.Level, lastSteps)) return level;
+
+            var (timing, changed) = clock.LastRand % 2 == 0 ? (0, slot.MaxLevel) : level == slot.MinLevel ? (1, level) : (2, level - 1);
+            clock.Pass(Timing.Lead.LevelAbility[timing][(int)fixedGender]!);
+            return changed;
+        }
+
+        bool PassCuteCharm()
+        {
+            if (!PassAbilityCheck(AbilityCheck.CuteCharm, Timing.Lead.LastSteps[lead.AbilityNumber][3])) return false;
+
+            var value = clock.LastRand;
+            clock.Divide(value, 3, Timing.Division);
+            if (value % 3 == 0)
             {
-                Pass(Timing.Lead.Level);
-                PassAbilityCheck(2, species.FixedGender == FixedGender.None
-                    ? Timing.Lead.LastSteps[lead.AbilityNumber][2]
-                    : Timing.Lead.FixedGenderLastSteps[lead.AbilityNumber][(int)species.FixedGender - 1]);
-                if (species.FixedGender == FixedGender.None) PassAbilityCheck(3, Timing.Lead.LastSteps[lead.AbilityNumber][3]);
+                clock.Pass(Timing.Lead.CuteCharm.Failed);
+                return false;
             }
-            return min + (int)(value % range);
+
+            clock.Pass(Timing.Lead.CuteCharm.Succeeded);
+            PassSteps(Timing.Lead.CuteCharm.GenderSteps, Timing.Lead.CuteCharm.LastGenderSteps[lead.IsFemaleWithCuteCharm ? 1 : 0]);
+            return true;
         }
 
         uint PassNature()
         {
-            if (lead.Pid is { } leadPid)
+            if (lead.Pid is { } leadPid && PassAbilityCheck(AbilityCheck.Synchronize, Timing.Lead.LastSteps[lead.AbilityNumber][4]))
             {
-                var isSynchronize = lead.Ability == LeadAbility.Synchronize;
-                PassAbilityCheck(4, isSynchronize ? Timing.Lead.SynchronizeLastSteps : Timing.Lead.LastSteps[lead.AbilityNumber][4]);
-                if (isSynchronize)
+                var fails = clock.LastRand % 2;
+                clock.Pass(Timing.Lead.Synchronize[fails]);
+                if (fails == 0)
                 {
-                    var fails = (reads >> 16) % 2;
-                    Pass(Timing.Lead.Synchronize[fails]);
-                    if (fails == 0)
-                    {
-                        Divide(leadPid, 25, Timing.Division);
-                        return leadPid % 25;
-                    }
+                    clock.Divide(leadPid, 25, Timing.Division);
+                    return leadPid % 25;
                 }
             }
 
-            var value = reads >> 16;
-            Divide(value, 25, Timing.Division);
+            var value = clock.LastRand;
+            clock.Divide(value, 25, Timing.Division);
             return value % 25;
         }
 
-        void PassAbilityCheck(int check, Segment[]?[] lastSteps)
+        uint PassPid()
+        {
+            clock.Pass(Timing.Nature);
+            while (true)
+            {
+                var pid = clock.Reads;
+                clock.Divide(pid, 25, Timing.Division);
+                if (pid % 25 == nature)
+                {
+                    clock.Pass(Timing.Accept.First);
+                    return pid;
+                }
+                clock.Pass(Timing.Retry);
+            }
+        }
+
+        uint PassPidWithCuteCharm(int genderRatio)
+        {
+            var timing = Timing.Lead.CuteCharm;
+            var leadGender = lead.IsFemaleWithCuteCharm ? 1 : 0;
+            clock.Pass(timing.Nature);
+            while (true)
+            {
+                var pid = clock.Reads;
+                clock.Divide(pid, 25, Timing.Division);
+                var gender = (pid & 0xFF) < genderRatio ? 1 : 0;
+                if (pid % 25 == nature && gender != leadGender)
+                {
+                    clock.Pass(timing.First[leadGender]);
+                    return pid;
+                }
+                clock.Pass(pid % 25 == nature ? timing.RetryGender[leadGender] : timing.Retry);
+            }
+        }
+
+        bool PassAbilityCheck(AbilityCheck check, Segment[]?[] lastSteps)
+        {
+            var isEffective = lead.EffectiveCheck == check;
+            PassSteps(
+                Timing.Lead.Steps[lead.AbilityNumber][(int)check],
+                isEffective ? Timing.Lead.OwnLastSteps[(lead.Ability, lead.AbilityNumber)] : lastSteps);
+            return isEffective;
+        }
+
+        void PassSteps(Segment[][]?[] steps, Segment[]?[] lastSteps)
         {
             var order = lead.Pid!.Value % 24;
-            foreach (var step in Timing.Lead.Steps[lead.AbilityNumber][check][order]!) PassStep(step);
+            foreach (var step in steps[order]!) PassStep(step);
             PassStep(lastSteps[order]!);
         }
 
         void PassStep(Segment[] step)
         {
-            Divide(lead.Pid!.Value, 24, Timing.Division);
-            foreach (var segment in step) Pass(segment);
+            clock.Divide(lead.Pid!.Value, 24, Timing.Division);
+            foreach (var segment in step) clock.Pass(segment);
         }
 
         void PassAccepted(uint pid)
         {
             var accept = Timing.Accept;
             var order = pid % 24;
-            division.Clear();
+            var division = new List<Segment>(10);
             Division.Collect(pid, 24, Timing.Division, division);
 
             for (var i = 1; i <= 4 * accept.Bodies.Length; i++)
             {
-                foreach (var segment in division) Pass(segment);
+                foreach (var segment in division) clock.Pass(segment);
                 if (i % 4 != 0)
                 {
-                    Pass(accept.Between[i % 4 - 1][order]);
+                    clock.Pass(accept.Between[i % 4 - 1][order]);
                     continue;
                 }
-                Pass(accept.Orders[order]);
-                Pass(i == 4 ? accept.Species[species.Cycles] : accept.Bodies[i / 4 - 1]!);
+                clock.Pass(accept.Orders[order]);
+                clock.Pass(i == 4 ? accept.Species[species.Cycles] : accept.Bodies[i / 4 - 1]!);
             }
-        }
-
-        void Divide(uint value, uint divisor, DivisionTiming timing)
-        {
-            division.Clear();
-            Division.Collect(value, divisor, timing, division);
-            foreach (var segment in division) Pass(segment);
-        }
-
-        void Pass(Segment segment)
-        {
-            if (delaysAfterReturn is not null && nextEvent - time >= segment.Length)
-            {
-                foreach (var _ in segment.Reads) reads = seed.GetRand() << 16 | reads >> 16;
-                time += segment.Length - segment.OverlapWithNext;
-                return;
-            }
-
-            delaysAfterReturn ??= segment.DmaDelaysAfterInterrupt[0]!;
-            foreach (var (load, store) in segment.Reads)
-            {
-                for (var n = Elapse(segment, load + 1); n > 0; n--) seed.Advance();
-                reads = seed.GetRand() << 16 | reads >> 16;
-                Elapse(segment, store + 1);
-            }
-            for (var n = Elapse(segment, segment.Length); n > 0; n--) seed.Advance();
-            time += segment.Length - segment.OverlapWithNext;
-            nextEvent = GetNextEvent();
-        }
-
-        int GetNextEvent()
-            => Math.Min(dma.NextTime, Math.Min(Clock.GetVCountTime(vcountFrame, shift), Clock.GetVBlankTime(vblankTimes.Count, shift)));
-
-        int Elapse(Segment segment, int end)
-        {
-            var vblanks = 0;
-            while (delaysAfterReturn is not null)
-            {
-                var vcount = Clock.GetVCountTime(vcountFrame, shift);
-                var vblank = Clock.GetVBlankTime(vblankTimes.Count, shift);
-                var interrupt = Math.Min(vcount, vblank);
-                if (interrupt - time >= segment.InterruptWaits.Length) interrupt = int.MaxValue;
-                var next = Math.Min(dma.NextTime, interrupt);
-                var offset = next - time;
-                if (offset >= end) return vblanks;
-
-                if (next == dma.NextTime)
-                {
-                    var elapsed = next - returnTime;
-                    var isJustAfterReturn = elapsed < delaysAfterReturn.Length;
-                    if (isJustAfterReturn && dma.NextKind != DmaKind.Sound)
-                        throw new NotSupportedException("割り込みから戻った直後にHBlankのDMAが入る");
-
-                    time += isJustAfterReturn ? delaysAfterReturn[elapsed] : segment.GetDmaDelay(dma.NextKind, offset);
-                    dma.MoveNext();
-                }
-                else if (next == vcount)
-                {
-                    time += segment.InterruptDelays[offset] + Clock.GetVCountCycles(sound, vcountFrame);
-                    vcountFrame++;
-                }
-                else
-                {
-                    if (vblankTimes.Count + 1 >= sound.Frames.Length)
-                        throw new ArgumentException("サウンド処理の長さが、生成が終わるまでのフレーム数より少ない", nameof(sound));
-
-                    var start = vblank + segment.InterruptWaits[offset];
-                    vblankTimes.Add(start);
-                    returnTime = Clock.PassLaterVBlank(start, area.IsDark, sound.Frames[vblankTimes.Count], ref dma);
-                    delaysAfterReturn = segment.DmaDelaysAfterInterrupt[offset];
-                    time += segment.InterruptDelays[offset] + returnTime - start;
-                    vblanks++;
-                }
-            }
-            return vblanks;
         }
     }
 }

@@ -15,7 +15,6 @@ sealed class SoundTable
 
     private readonly record struct Cell(int Cycles, int CounterDifferences, int DmaDelays);
 
-    private readonly int _start;
     private readonly int _loopStart;
     private readonly int _period;
     private readonly int[][] _counterDifferences;
@@ -24,15 +23,15 @@ sealed class SoundTable
     private readonly int[][] _dmaDelayIndexes;
     private readonly Cell[] _cells;
 
+    public int Start { get; }
+
     public static SoundTable Get(Song song, Place place) => _tables[(song, place)].Value;
 
     public ImmutableArray<SoundFrame> GetFrames(int updatesOfBgm, int updateCount)
     {
-        ArgumentOutOfRangeException.ThrowIfLessThan(updatesOfBgm, _start);
-
         var updates = updatesOfBgm < _loopStart + _period ? updatesOfBgm : _loopStart + (updatesOfBgm - _loopStart) % _period;
         return [.. Enumerable.Range(0, FrameCount)
-            .Select(frame => GetFrame(_cells[(updates - _start) * FrameCount + frame], updateCount + frame, _defaultDmaDelays[Math.Min(frame, 1)]))];
+            .Select(frame => GetFrame(_cells[(updates - Start) * FrameCount + frame], updateCount + frame, _defaultDmaDelays[Math.Min(frame, 1)]))];
     }
 
     private SoundFrame GetFrame(Cell cell, int updateCount, ImmutableArray<DmaDelayRange> defaultDmaDelays)
@@ -48,14 +47,14 @@ sealed class SoundTable
     private static SoundTable Read(Song song, Place place)
     {
         using var stream = typeof(SoundTable).Assembly.GetManifestResourceStream($"{(int)song}{(place == Place.Outdoor ? "-outdoor" : "")}.bin")
-            ?? throw new NotSupportedException($"{song} ({place}) のサウンド処理の時間のテーブルがない");
+            ?? throw new ArgumentException($"{song} が流れる{(place == Place.Outdoor ? "屋外" : "屋内")}のマップでは、野生のポケモンが出ません。", nameof(song));
         using var reader = new BinaryReader(new BrotliStream(stream, CompressionMode.Decompress));
         return new(reader);
     }
 
     private SoundTable(BinaryReader reader)
     {
-        _start = reader.Read7BitEncodedInt();
+        Start = reader.Read7BitEncodedInt();
         _loopStart = reader.Read7BitEncodedInt();
         _period = reader.Read7BitEncodedInt();
         _counterDifferences = ReadAll(() => ReadMany(CounterCount, ReadSigned));
@@ -64,7 +63,7 @@ sealed class SoundTable
         _dmaDelays = ReadAll(() => ranges[reader.Read7BitEncodedInt()].Select(x => new DmaDelayRange(x.Start, [.. reader.ReadBytes(x.Length)])).ToImmutableArray());
         _dmaDelayIndexes = ReadAll(() => ReadMany(CounterCount * 2, reader.Read7BitEncodedInt));
 
-        var count = (_loopStart + _period - _start) * FrameCount;
+        var count = (_loopStart + _period - Start) * FrameCount;
         var cycles = ReadMany(count, ReadSigned);
         var differences = ReadMany(count, reader.Read7BitEncodedInt);
         var delays = ReadMany(count, reader.Read7BitEncodedInt);

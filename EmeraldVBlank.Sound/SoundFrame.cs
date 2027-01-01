@@ -17,6 +17,6 @@ public readonly record struct SoundFrame(int Cycles, ImmutableArray<DmaDelayRang
         {
             if (offset >= start && offset < start + delays.Length) return delays[offset - start];
         }
-        return offset >= MixingStartLimit ? DefaultDmaDelay : throw new InvalidOperationException($"音のDMAの位置 {offset} がテーブルの範囲に入っていない");
+        return offset >= MixingStartLimit ? DefaultDmaDelay : throw new NotImplementedException("予測できませんでした。入力の誤りではなく、このライブラリが未対応の計算が必要になったためです。");
     }
 }
